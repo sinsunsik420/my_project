@@ -49,6 +49,7 @@ resize();
 var STATE_TITLE = 0, STATE_PLAY = 1, STATE_OVER = 2;
 var state = STATE_TITLE;
 var score = 0, lives = 3, frame = 0;
+var level = 1, levelUpTimer = 0; // スコア1,000点ごとにレベル（難易度）上昇
 var player, bullets, enemies, enemyBullets, particles, stars;
 
 function resetGame() {
@@ -60,6 +61,8 @@ function resetGame() {
   score = 0;
   lives = 3;
   frame = 0;
+  level = 1;
+  levelUpTimer = 0;
 }
 stars = [];
 for (var i = 0; i < 70; i++) {
@@ -107,7 +110,7 @@ document.addEventListener("gesturestart", function (e) { e.preventDefault(); });
 // 種類: 0=円(まっすぐ降下) 1=四角(蛇行) 2=ひし形(弾を撃つ) 3=大きな六角形(耐久力高・放射弾)
 function spawnEnemy() {
   var type = Math.floor(Math.random() * 4);
-  var diff = Math.min(1 + frame / 3600, 2.2); // 時間経過で少し速く
+  var diff = Math.min(1 + (level - 1) * 0.08, 1.8); // レベルが上がるほど敵が速く
   var base = {
     type: type,
     x: 30 + Math.random() * (W - 60),
@@ -118,8 +121,8 @@ function spawnEnemy() {
   };
   if (type === 0) { base.r = 16; base.hp = 1; base.vy = (1.6 + Math.random()) * diff; base.score = 100; }
   if (type === 1) { base.r = 15; base.hp = 2; base.vy = 1.3 * diff; base.score = 150; base.phase = Math.random() * Math.PI * 2; }
-  if (type === 2) { base.r = 15; base.hp = 3; base.vy = 1.0 * diff; base.score = 200; }
-  if (type === 3) { base.r = 30; base.hp = 14; base.vy = 0.55 * diff; base.score = 500; }
+  if (type === 2) { base.r = 15; base.hp = 3 + Math.floor((level - 1) / 2); base.vy = 1.0 * diff; base.score = 200; }
+  if (type === 3) { base.r = 30; base.hp = 14 + (level - 1) * 2; base.vy = 0.55 * diff; base.score = 500; }
   enemies.push(base);
 }
 
@@ -142,6 +145,7 @@ function update() {
   }
   if (state !== STATE_PLAY) return;
   frame++;
+  if (levelUpTimer > 0) levelUpTimer--;
 
   // 自機: 指の位置へなめらかに追随
   if (targetX !== null) {
@@ -162,8 +166,13 @@ function update() {
   bullets = bullets.filter(function (b) { b.y += b.vy; return b.y > -20; });
 
   // 敵の出現（ランダムな間隔・位置）
-  var interval = Math.max(28, 65 - Math.floor(frame / 240));
-  if (frame % interval === 0 && Math.random() < 0.9) spawnEnemy();
+  // レベルが上がるほど出現間隔が短くなり、同時出現も増える
+  var interval = Math.max(16, 60 - (level - 1) * 6);
+  if (frame % interval === 0 && Math.random() < 0.9) {
+    spawnEnemy();
+    if (Math.random() < Math.min(0.65, (level - 1) * 0.12)) spawnEnemy();
+    if (level >= 6 && Math.random() < 0.3) spawnEnemy();
+  }
 
   // 敵の移動と攻撃
   for (var ei = enemies.length - 1; ei >= 0; ei--) {
@@ -176,18 +185,24 @@ function update() {
       e.shootTimer--;
       if (e.shootTimer <= 0 && e.y > 0 && e.y < H * 0.6) {
         if (e.type === 2) {
-          // 自機狙い弾
+          // 自機狙い弾（レベルが上がると扇状に弾数が増え、速くなる）
           var a = Math.atan2(player.y - e.y, player.x - e.x);
-          enemyBullets.push({ x: e.x, y: e.y, vx: Math.cos(a) * 2.6, vy: Math.sin(a) * 2.6, r: 5 });
-          e.shootTimer = 110;
+          var shots = Math.min(5, 1 + Math.floor((level - 1) / 2));
+          var bSpeed = Math.min(4.2, 2.6 + (level - 1) * 0.15);
+          for (var si = 0; si < shots; si++) {
+            var sa = a + (si - (shots - 1) / 2) * 0.16;
+            enemyBullets.push({ x: e.x, y: e.y, vx: Math.cos(sa) * bSpeed, vy: Math.sin(sa) * bSpeed, r: 5 });
+          }
+          e.shootTimer = Math.max(45, 110 - (level - 1) * 10);
         } else {
           // 放射状の弾幕
-          var n = 12, off = Math.random() * Math.PI;
+          var n = Math.min(28, 12 + (level - 1) * 2), off = Math.random() * Math.PI;
+          var rSpeed = Math.min(3.0, 1.9 + (level - 1) * 0.1);
           for (var k = 0; k < n; k++) {
             var aa = off + (k / n) * Math.PI * 2;
-            enemyBullets.push({ x: e.x, y: e.y, vx: Math.cos(aa) * 1.9, vy: Math.sin(aa) * 1.9, r: 5 });
+            enemyBullets.push({ x: e.x, y: e.y, vx: Math.cos(aa) * rSpeed, vy: Math.sin(aa) * rSpeed, r: 5 });
           }
-          e.shootTimer = 150;
+          e.shootTimer = Math.max(70, 150 - (level - 1) * 12);
         }
       }
     }
@@ -211,6 +226,8 @@ function update() {
         en.hp--;
         if (en.hp <= 0) {
           score += en.score;
+          var newLevel = Math.floor(score / 1000) + 1;
+          if (newLevel > level) { level = newLevel; levelUpTimer = 90; }
           explode(en.x, en.y, ENEMY_COLORS[en.type], 18);
           enemies.splice(ej, 1);
         }
@@ -346,11 +363,24 @@ function draw() {
     ctx.font = "bold 18px -apple-system, sans-serif";
     ctx.textAlign = "left";
     ctx.fillText("SCORE " + score, 14, 32);
+    ctx.font = "bold 14px -apple-system, sans-serif";
+    ctx.fillStyle = "#ffb84d";
+    ctx.fillText("LEVEL " + level + "  (next " + (level * 1000) + ")", 14, 54);
     ctx.textAlign = "right";
     var hearts = "";
     for (var li = 0; li < Math.max(0, lives); li++) hearts += "▲ ";
     ctx.fillStyle = "#7fd4ff";
     ctx.fillText(hearts, W - 10, 32);
+  }
+
+  if (state === STATE_PLAY && levelUpTimer > 0) {
+    ctx.textAlign = "center";
+    ctx.font = "bold 30px -apple-system, sans-serif";
+    ctx.fillStyle = "#ffe97f";
+    ctx.fillText("LEVEL " + level + "!", W / 2, H * 0.3);
+    ctx.font = "15px -apple-system, sans-serif";
+    ctx.fillStyle = "#ffffff";
+    ctx.fillText("敵と弾幕が強化されました", W / 2, H * 0.3 + 28);
   }
 
   // タイトル／ゲームオーバー
@@ -361,7 +391,7 @@ function draw() {
     ctx.fillText(state === STATE_TITLE ? "弾幕シューティング" : "GAME OVER", W / 2, H * 0.38);
     if (state === STATE_OVER) {
       ctx.font = "20px -apple-system, sans-serif";
-      ctx.fillText("SCORE " + score, W / 2, H * 0.38 + 42);
+      ctx.fillText("SCORE " + score + " / LEVEL " + level, W / 2, H * 0.38 + 42);
     }
     ctx.font = "17px -apple-system, sans-serif";
     ctx.fillStyle = "#cdd6ff";
