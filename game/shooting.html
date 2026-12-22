@@ -1,0 +1,387 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>弾幕シューティング</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100%; height: 100%;
+    overflow: hidden;
+    background: #050510;
+    /* スクロール・ズーム・長押しメニューを無効化 */
+    touch-action: none;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent;
+    font-family: -apple-system, "Hiragino Sans", sans-serif;
+  }
+  #game { display: block; width: 100%; height: 100%; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+"use strict";
+
+// ===== 画面セットアップ（Retina対応） =====
+var canvas = document.getElementById("game");
+var ctx = canvas.getContext("2d");
+var W = 0, H = 0;
+
+function resize() {
+  var dpr = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth;
+  H = window.innerHeight;
+  canvas.width = Math.floor(W * dpr);
+  canvas.height = Math.floor(H * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+window.addEventListener("resize", resize);
+window.addEventListener("orientationchange", function () { setTimeout(resize, 100); });
+resize();
+
+// ===== ゲーム状態 =====
+var STATE_TITLE = 0, STATE_PLAY = 1, STATE_OVER = 2;
+var state = STATE_TITLE;
+var score = 0, lives = 3, frame = 0;
+var player, bullets, enemies, enemyBullets, particles, stars;
+
+function resetGame() {
+  player = { x: W / 2, y: H * 0.8, r: 14, hitR: 4, invincible: 0, shootTimer: 0 };
+  bullets = [];
+  enemies = [];
+  enemyBullets = [];
+  particles = [];
+  score = 0;
+  lives = 3;
+  frame = 0;
+}
+stars = [];
+for (var i = 0; i < 70; i++) {
+  stars.push({ x: Math.random(), y: Math.random(), s: Math.random() * 1.8 + 0.4, v: Math.random() * 1.2 + 0.3 });
+}
+resetGame();
+
+// ===== 入力（タッチ／マウス） =====
+// 指の位置そのものではなく、少し上に自機を表示して指で隠れないようにする
+var TOUCH_OFFSET_Y = 70;
+var targetX = null, targetY = null;
+
+function setTarget(clientX, clientY) {
+  targetX = clientX;
+  targetY = clientY - TOUCH_OFFSET_Y;
+}
+function onStart(e) {
+  e.preventDefault();
+  var t = e.touches ? e.touches[0] : e;
+  if (state !== STATE_PLAY) {
+    resetGame();
+    state = STATE_PLAY;
+    setTarget(t.clientX, t.clientY);
+    player.x = targetX;
+    player.y = targetY;
+    return;
+  }
+  setTarget(t.clientX, t.clientY);
+}
+function onMove(e) {
+  e.preventDefault();
+  var t = e.touches ? e.touches[0] : e;
+  setTarget(t.clientX, t.clientY);
+}
+canvas.addEventListener("touchstart", onStart, { passive: false });
+canvas.addEventListener("touchmove", onMove, { passive: false });
+canvas.addEventListener("touchend", function (e) { e.preventDefault(); }, { passive: false });
+canvas.addEventListener("mousedown", onStart);
+canvas.addEventListener("mousemove", function (e) { if (e.buttons) onMove(e); });
+// iOS Safari のスクロール・ピンチズーム抑止
+document.addEventListener("touchmove", function (e) { e.preventDefault(); }, { passive: false });
+document.addEventListener("gesturestart", function (e) { e.preventDefault(); });
+
+// ===== 敵の生成 =====
+// 種類: 0=円(まっすぐ降下) 1=四角(蛇行) 2=ひし形(弾を撃つ) 3=大きな六角形(耐久力高・放射弾)
+function spawnEnemy() {
+  var type = Math.floor(Math.random() * 4);
+  var diff = Math.min(1 + frame / 3600, 2.2); // 時間経過で少し速く
+  var base = {
+    type: type,
+    x: 30 + Math.random() * (W - 60),
+    y: -40,
+    t: 0,
+    shootTimer: 60 + Math.random() * 60,
+    angle: 0
+  };
+  if (type === 0) { base.r = 16; base.hp = 1; base.vy = (1.6 + Math.random()) * diff; base.score = 100; }
+  if (type === 1) { base.r = 15; base.hp = 2; base.vy = 1.3 * diff; base.score = 150; base.phase = Math.random() * Math.PI * 2; }
+  if (type === 2) { base.r = 15; base.hp = 3; base.vy = 1.0 * diff; base.score = 200; }
+  if (type === 3) { base.r = 30; base.hp = 14; base.vy = 0.55 * diff; base.score = 500; }
+  enemies.push(base);
+}
+
+function explode(x, y, color, n) {
+  for (var i = 0; i < n; i++) {
+    var a = Math.random() * Math.PI * 2;
+    var sp = Math.random() * 3 + 0.5;
+    particles.push({ x: x, y: y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, life: 30 + Math.random() * 20, color: color });
+  }
+}
+
+var ENEMY_COLORS = ["#ff5a5a", "#ffb84d", "#c65aff", "#ff3d7f"];
+
+// ===== 更新 =====
+function update() {
+  // 星空は常に流れる
+  for (var i = 0; i < stars.length; i++) {
+    stars[i].y += stars[i].v / H * 2;
+    if (stars[i].y > 1) { stars[i].y = 0; stars[i].x = Math.random(); }
+  }
+  if (state !== STATE_PLAY) return;
+  frame++;
+
+  // 自機: 指の位置へなめらかに追随
+  if (targetX !== null) {
+    player.x += (targetX - player.x) * 0.35;
+    player.y += (targetY - player.y) * 0.35;
+  }
+  player.x = Math.max(player.r, Math.min(W - player.r, player.x));
+  player.y = Math.max(player.r, Math.min(H - player.r, player.y));
+  if (player.invincible > 0) player.invincible--;
+
+  // 自機の弾（自動発射・2連装）
+  player.shootTimer--;
+  if (player.shootTimer <= 0) {
+    player.shootTimer = 7;
+    bullets.push({ x: player.x - 8, y: player.y - 14, vy: -11 });
+    bullets.push({ x: player.x + 8, y: player.y - 14, vy: -11 });
+  }
+  bullets = bullets.filter(function (b) { b.y += b.vy; return b.y > -20; });
+
+  // 敵の出現（ランダムな間隔・位置）
+  var interval = Math.max(28, 65 - Math.floor(frame / 240));
+  if (frame % interval === 0 && Math.random() < 0.9) spawnEnemy();
+
+  // 敵の移動と攻撃
+  for (var ei = enemies.length - 1; ei >= 0; ei--) {
+    var e = enemies[ei];
+    e.t++;
+    e.y += e.vy;
+    e.angle += 0.02;
+    if (e.type === 1) e.x += Math.sin(e.t * 0.05 + e.phase) * 2.2;
+    if (e.type === 2 || e.type === 3) {
+      e.shootTimer--;
+      if (e.shootTimer <= 0 && e.y > 0 && e.y < H * 0.6) {
+        if (e.type === 2) {
+          // 自機狙い弾
+          var a = Math.atan2(player.y - e.y, player.x - e.x);
+          enemyBullets.push({ x: e.x, y: e.y, vx: Math.cos(a) * 2.6, vy: Math.sin(a) * 2.6, r: 5 });
+          e.shootTimer = 110;
+        } else {
+          // 放射状の弾幕
+          var n = 12, off = Math.random() * Math.PI;
+          for (var k = 0; k < n; k++) {
+            var aa = off + (k / n) * Math.PI * 2;
+            enemyBullets.push({ x: e.x, y: e.y, vx: Math.cos(aa) * 1.9, vy: Math.sin(aa) * 1.9, r: 5 });
+          }
+          e.shootTimer = 150;
+        }
+      }
+    }
+    if (e.y > H + 50) enemies.splice(ei, 1);
+  }
+
+  // 敵弾の移動
+  enemyBullets = enemyBullets.filter(function (b) {
+    b.x += b.vx; b.y += b.vy;
+    return b.x > -20 && b.x < W + 20 && b.y > -20 && b.y < H + 20;
+  });
+
+  // 自機の弾 × 敵
+  for (var bi = bullets.length - 1; bi >= 0; bi--) {
+    var b = bullets[bi], hit = false;
+    for (var ej = enemies.length - 1; ej >= 0; ej--) {
+      var en = enemies[ej];
+      var dx = b.x - en.x, dy = b.y - en.y;
+      if (dx * dx + dy * dy < (en.r + 4) * (en.r + 4)) {
+        hit = true;
+        en.hp--;
+        if (en.hp <= 0) {
+          score += en.score;
+          explode(en.x, en.y, ENEMY_COLORS[en.type], 18);
+          enemies.splice(ej, 1);
+        }
+        break;
+      }
+    }
+    if (hit) bullets.splice(bi, 1);
+  }
+
+  // 敵・敵弾 × 自機（当たり判定は中心の小さい円のみ＝弾幕系仕様）
+  if (player.invincible === 0) {
+    var dead = false;
+    for (var ci = 0; ci < enemyBullets.length; ci++) {
+      var cb = enemyBullets[ci];
+      var cdx = cb.x - player.x, cdy = cb.y - player.y;
+      if (cdx * cdx + cdy * cdy < (cb.r + player.hitR) * (cb.r + player.hitR)) { dead = true; break; }
+    }
+    if (!dead) {
+      for (var cj = 0; cj < enemies.length; cj++) {
+        var ce = enemies[cj];
+        var edx = ce.x - player.x, edy = ce.y - player.y;
+        if (edx * edx + edy * edy < (ce.r * 0.8 + player.hitR) * (ce.r * 0.8 + player.hitR)) { dead = true; break; }
+      }
+    }
+    if (dead) {
+      explode(player.x, player.y, "#7fd4ff", 30);
+      lives--;
+      enemyBullets = [];
+      if (lives < 0) {
+        state = STATE_OVER;
+      } else {
+        player.invincible = 150; // 復活直後は無敵
+        player.x = W / 2; player.y = H * 0.8;
+        targetX = player.x; targetY = player.y;
+      }
+    }
+  }
+
+  // パーティクル
+  particles = particles.filter(function (p) {
+    p.x += p.vx; p.y += p.vy; p.life--;
+    return p.life > 0;
+  });
+}
+
+// ===== 描画 =====
+function polygon(x, y, r, sides, rot) {
+  ctx.beginPath();
+  for (var i = 0; i < sides; i++) {
+    var a = rot + (i / sides) * Math.PI * 2;
+    var px = x + Math.cos(a) * r, py = y + Math.sin(a) * r;
+    if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+  }
+  ctx.closePath();
+}
+
+function draw() {
+  ctx.fillStyle = "#050510";
+  ctx.fillRect(0, 0, W, H);
+
+  // 星空
+  ctx.fillStyle = "#aab6ff";
+  for (var i = 0; i < stars.length; i++) {
+    ctx.globalAlpha = 0.35 + stars[i].s * 0.3;
+    ctx.fillRect(stars[i].x * W, stars[i].y * H, stars[i].s, stars[i].s);
+  }
+  ctx.globalAlpha = 1;
+
+  if (state !== STATE_TITLE) {
+    // 敵
+    for (var ei = 0; ei < enemies.length; ei++) {
+      var e = enemies[ei];
+      ctx.fillStyle = ENEMY_COLORS[e.type];
+      ctx.strokeStyle = "rgba(255,255,255,0.7)";
+      ctx.lineWidth = 1.5;
+      if (e.type === 0) { ctx.beginPath(); ctx.arc(e.x, e.y, e.r, 0, Math.PI * 2); }
+      else if (e.type === 1) polygon(e.x, e.y, e.r, 4, e.angle);
+      else if (e.type === 2) polygon(e.x, e.y, e.r, 4, Math.PI / 4 + Math.sin(e.t * 0.03) * 0.3);
+      else polygon(e.x, e.y, e.r, 6, e.angle * 0.6);
+      ctx.fill(); ctx.stroke();
+      // 中心の核
+      ctx.fillStyle = "#ffffff";
+      ctx.beginPath(); ctx.arc(e.x, e.y, 3.5, 0, Math.PI * 2); ctx.fill();
+    }
+
+    // 自機の弾
+    ctx.fillStyle = "#ffe97f";
+    for (var bi = 0; bi < bullets.length; bi++) {
+      ctx.beginPath();
+      ctx.ellipse(bullets[bi].x, bullets[bi].y, 3, 8, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 敵弾
+    for (var ci = 0; ci < enemyBullets.length; ci++) {
+      var b = enemyBullets[ci];
+      ctx.fillStyle = "#ff4dd2";
+      ctx.beginPath(); ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "#ffffff";
+      ctx.beginPath(); ctx.arc(b.x, b.y, 2, 0, Math.PI * 2); ctx.fill();
+    }
+
+    // 自機（三角形）。無敵中は点滅
+    if (state === STATE_PLAY && !(player.invincible > 0 && Math.floor(frame / 4) % 2 === 0)) {
+      ctx.fillStyle = "#7fd4ff";
+      ctx.strokeStyle = "#ffffff";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(player.x, player.y - 18);
+      ctx.lineTo(player.x - 14, player.y + 14);
+      ctx.lineTo(player.x, player.y + 7);
+      ctx.lineTo(player.x + 14, player.y + 14);
+      ctx.closePath();
+      ctx.fill(); ctx.stroke();
+      // 当たり判定のコア
+      ctx.fillStyle = "#ffffff";
+      ctx.beginPath(); ctx.arc(player.x, player.y, player.hitR, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "#ff3b30";
+      ctx.beginPath(); ctx.arc(player.x, player.y, 2, 0, Math.PI * 2); ctx.fill();
+    }
+
+    // パーティクル
+    for (var pi = 0; pi < particles.length; pi++) {
+      var p = particles[pi];
+      ctx.globalAlpha = Math.max(0, p.life / 50);
+      ctx.fillStyle = p.color;
+      ctx.fillRect(p.x - 2, p.y - 2, 4, 4);
+    }
+    ctx.globalAlpha = 1;
+
+    // HUD
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "bold 18px -apple-system, sans-serif";
+    ctx.textAlign = "left";
+    ctx.fillText("SCORE " + score, 14, 32);
+    ctx.textAlign = "right";
+    var hearts = "";
+    for (var li = 0; li < Math.max(0, lives); li++) hearts += "▲ ";
+    ctx.fillStyle = "#7fd4ff";
+    ctx.fillText(hearts, W - 10, 32);
+  }
+
+  // タイトル／ゲームオーバー
+  if (state !== STATE_PLAY) {
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "bold 34px -apple-system, sans-serif";
+    ctx.fillText(state === STATE_TITLE ? "弾幕シューティング" : "GAME OVER", W / 2, H * 0.38);
+    if (state === STATE_OVER) {
+      ctx.font = "20px -apple-system, sans-serif";
+      ctx.fillText("SCORE " + score, W / 2, H * 0.38 + 42);
+    }
+    ctx.font = "17px -apple-system, sans-serif";
+    ctx.fillStyle = "#cdd6ff";
+    ctx.fillText("指でなぞって自機を動かそう", W / 2, H * 0.52);
+    ctx.fillText("弾は自動で発射されます", W / 2, H * 0.52 + 26);
+    ctx.font = "bold 20px -apple-system, sans-serif";
+    ctx.fillStyle = "#ffe97f";
+    if (Math.floor(Date.now() / 500) % 2 === 0) {
+      ctx.fillText(state === STATE_TITLE ? "タップしてスタート" : "タップしてもう一度", W / 2, H * 0.64);
+    }
+  }
+}
+
+// ===== メインループ =====
+function loop() {
+  update();
+  draw();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
